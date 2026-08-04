@@ -584,7 +584,65 @@ func (s *SigNoz) ListAlerts(ctx context.Context, params types.ListAlertsParams) 
 func (s *SigNoz) ListAlertRules(ctx context.Context) (json.RawMessage, error) {
 	reqURL := fmt.Sprintf("%s/api/v2/rules", s.baseURL)
 	s.logger.DebugContext(s.ensureTenantContext(ctx), "Fetching alert rules from SigNoz", slog.String("url", reqURL))
-	return s.doRequest(ctx, http.MethodGet, reqURL, nil, DefaultQueryTimeout)
+	raw, err := s.doRequest(ctx, http.MethodGet, reqURL, nil, DefaultQueryTimeout)
+	if err == nil && looksLikeJSON(raw) {
+		return raw, nil
+	}
+
+	// SigNoz до ~v0.110 не знает /api/v2/rules: SPA-роутер отдаёт на него HTML
+	// со статусом 200, поэтому ошибки здесь нет — есть валидный ответ, который
+	// не является JSON. Отличить это от «сервер лёг» можно только по телу, что и
+	// делает looksLikeJSON. Наш инстанс — v0.104.0, там правила живут на v1.
+	legacyURL := fmt.Sprintf("%s/api/v1/rules", s.baseURL)
+	s.logger.DebugContext(s.ensureTenantContext(ctx), "v2 rules unavailable, falling back to v1",
+		slog.String("url", legacyURL))
+	legacy, legacyErr := s.doRequest(ctx, http.MethodGet, legacyURL, nil, DefaultQueryTimeout)
+	if legacyErr != nil {
+		if err != nil {
+			return nil, err
+		}
+		return nil, legacyErr
+	}
+	return normalizeLegacyRules(legacy), nil
+}
+
+// normalizeLegacyRules приводит ответ /api/v1/rules к форме /api/v2/rules.
+// v1 заворачивает список в объект ({"data":{"rules":[…]}}), v2 отдаёт массив
+// прямо в data — парсер выше ждёт второе. Если формат неожиданный, возвращаем
+// как есть: пусть ошибку покажет парсер, а не молча пустой список.
+func normalizeLegacyRules(raw json.RawMessage) json.RawMessage {
+	var wrapper struct {
+		Status string `json:"status"`
+		Data   struct {
+			Rules json.RawMessage `json:"rules"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(raw, &wrapper); err != nil || len(wrapper.Data.Rules) == 0 {
+		return raw
+	}
+	out, err := json.Marshal(map[string]json.RawMessage{
+		"status": json.RawMessage(`"success"`),
+		"data":   wrapper.Data.Rules,
+	})
+	if err != nil {
+		return raw
+	}
+	return out
+}
+
+// looksLikeJSON отличает JSON-ответ от HTML-заглушки SPA-роутера.
+func looksLikeJSON(raw json.RawMessage) bool {
+	for _, b := range raw {
+		switch b {
+		case ' ', '\t', '\r', '\n':
+			continue
+		case '{', '[':
+			return true
+		default:
+			return false
+		}
+	}
+	return false
 }
 
 func (s *SigNoz) GetAlertByRuleID(ctx context.Context, ruleID string) (json.RawMessage, error) {
