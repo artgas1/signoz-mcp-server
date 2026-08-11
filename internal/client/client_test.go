@@ -1697,6 +1697,105 @@ func TestNewClient_ReservedHeadersSkipped(t *testing.T) {
 	assert.NoError(t, err)
 }
 
+func TestListMetrics_UsesV2CatalogWhenAvailable(t *testing.T) {
+	var requests atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		assert.Equal(t, http.MethodGet, r.Method)
+		assert.Equal(t, "/api/v2/metrics", r.URL.Path)
+		assert.Equal(t, "system.cpu", r.URL.Query().Get("searchText"))
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"status":"success","data":{"metrics":[]}}`))
+	}))
+	defer server.Close()
+
+	client := NewClient(logpkg.New("error"), server.URL, "k", "SIGNOZ-API-KEY", nil)
+	raw, err := client.ListMetrics(context.Background(), 100, 200, 5, "system.cpu", "")
+	require.NoError(t, err)
+	assert.JSONEq(t, `{"status":"success","data":{"metrics":[]}}`, string(raw))
+	assert.Equal(t, int32(1), requests.Load())
+}
+
+func TestListMetrics_FallsBackToLegacyCatalogAndNormalizesNames(t *testing.T) {
+	var legacyBody []byte
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v2/metrics":
+			w.Header().Set("Content-Type", "text/html")
+			_, _ = w.Write([]byte(`<!doctype html><html></html>`))
+		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/metrics":
+			var err error
+			legacyBody, err = io.ReadAll(r.Body)
+			require.NoError(t, err)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"status":"success","data":{"metrics":[{"metric_name":"system.cpu.load_average.5m","description":"CPU load","type":"gauge","unit":"1","timeseries":2,"samples":48,"lastReceived":123}],"total":1}}`))
+		default:
+			http.Error(w, "unexpected request", http.StatusNotFound)
+		}
+	}))
+	defer server.Close()
+
+	client := NewClient(logpkg.New("error"), server.URL, "k", "SIGNOZ-API-KEY", nil)
+	raw, err := client.ListMetrics(context.Background(), 100, 200, 25, "", "")
+	require.NoError(t, err)
+	assert.JSONEq(t, `{
+		"offset":0,
+		"limit":25,
+		"orderBy":{"columnName":"metric_name","order":"asc"},
+		"start":100,
+		"end":200,
+		"filters":{"items":[],"op":"and"}
+	}`, string(legacyBody))
+	assert.JSONEq(t, `{"status":"success","data":{"metrics":[{"metricName":"system.cpu.load_average.5m","description":"CPU load","type":"gauge","unit":"1","timeseries":2,"samples":48,"lastReceived":123}],"total":1}}`, string(raw))
+}
+
+func TestListMetrics_LegacyExactSearchEnrichesQueryMetadata(t *testing.T) {
+	const metricName = "system.cpu.load_average.5m"
+	var metadataRequests atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v2/metrics":
+			_, _ = w.Write([]byte(`<html>SigNoz</html>`))
+		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/metrics":
+			body, err := io.ReadAll(r.Body)
+			require.NoError(t, err)
+			assert.Contains(t, string(body), `"value":"`+metricName+`"`)
+			assert.Contains(t, string(body), `"op":"CONTAINS"`)
+			_, _ = w.Write([]byte(`{"status":"success","data":{"metrics":[{"metric_name":"` + metricName + `","type":"gauge"}],"total":1}}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v4/metric/metric_metadata":
+			metadataRequests.Add(1)
+			assert.Equal(t, metricName, r.URL.Query().Get("metricName"))
+			_, _ = w.Write([]byte(`{"description":"CPU load","unit":"1","type":"gauge","isMonotonic":false,"temporality":"unspecified"}`))
+		default:
+			http.Error(w, "unexpected request", http.StatusNotFound)
+		}
+	}))
+	defer server.Close()
+
+	client := NewClient(logpkg.New("error"), server.URL, "k", "SIGNOZ-API-KEY", nil)
+	raw, err := client.ListMetrics(context.Background(), 0, 0, 10, metricName, "")
+	require.NoError(t, err)
+	assert.Equal(t, int32(1), metadataRequests.Load())
+	assert.JSONEq(t, `{"status":"success","data":{"metrics":[{"metricName":"system.cpu.load_average.5m","description":"CPU load","type":"gauge","unit":"1","isMonotonic":false,"temporality":"unspecified"}],"total":1}}`, string(raw))
+}
+
+func TestListMetrics_DoesNotMisrouteMeterSourceToLegacyStore(t *testing.T) {
+	var legacyRequests atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost && r.URL.Path == "/api/v1/metrics" {
+			legacyRequests.Add(1)
+		}
+		_, _ = w.Write([]byte(`<html>SigNoz</html>`))
+	}))
+	defer server.Close()
+
+	client := NewClient(logpkg.New("error"), server.URL, "k", "SIGNOZ-API-KEY", nil)
+	_, err := client.ListMetrics(context.Background(), 0, 0, 10, "", "meter")
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), `source "meter"`)
+	assert.Equal(t, int32(0), legacyRequests.Load())
+}
+
 func TestCreateAlertRule_v2Returns201(t *testing.T) {
 	var gotPath, gotMethod string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

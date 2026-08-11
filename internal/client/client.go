@@ -545,7 +545,181 @@ func (s *SigNoz) ListMetrics(ctx context.Context, start, end int64, limit int, s
 
 	reqURL := fmt.Sprintf("%s/api/v2/metrics?%s", s.baseURL, params.Encode())
 	s.logger.DebugContext(s.ensureTenantContext(ctx), "Listing metrics", slog.String("searchText", searchText))
-	return s.doRequest(ctx, http.MethodGet, reqURL, nil, DefaultQueryTimeout)
+	raw, err := s.doRequest(ctx, http.MethodGet, reqURL, nil, DefaultQueryTimeout)
+	if err == nil && metricsCatalogLooksValid(raw) {
+		return raw, nil
+	}
+
+	// SigNoz v0.104 exposes the metrics explorer catalog as a read-only POST
+	// on /api/v1/metrics. Unknown GET routes are handled by the SPA and return
+	// HTML with status 200, so status alone cannot detect this API generation.
+	// The legacy endpoint has no meter-source selector; do not silently return
+	// the default store when the caller explicitly requested another source.
+	if source != "" {
+		if err != nil {
+			return nil, err
+		}
+		return nil, fmt.Errorf("SigNoz instance does not expose /api/v2/metrics required for source %q", source)
+	}
+
+	s.logger.DebugContext(s.ensureTenantContext(ctx), "v2 metrics unavailable, falling back to v1",
+		slog.String("url", fmt.Sprintf("%s/api/v1/metrics", s.baseURL)))
+	legacy, legacyErr := s.listLegacyMetrics(ctx, start, end, limit, searchText)
+	if legacyErr != nil {
+		if err != nil {
+			return nil, fmt.Errorf("list metrics via v2: %w; legacy v1 fallback: %v", err, legacyErr)
+		}
+		return nil, legacyErr
+	}
+	return legacy, nil
+}
+
+type legacyMetricDetail struct {
+	MetricName   string `json:"metric_name"`
+	Description  string `json:"description"`
+	Type         string `json:"type"`
+	Unit         string `json:"unit"`
+	TimeSeries   uint64 `json:"timeseries"`
+	Samples      uint64 `json:"samples"`
+	LastReceived int64  `json:"lastReceived"`
+}
+
+type normalizedMetricDetail struct {
+	MetricName   string  `json:"metricName"`
+	Description  string  `json:"description,omitempty"`
+	Type         string  `json:"type,omitempty"`
+	Unit         string  `json:"unit,omitempty"`
+	TimeSeries   uint64  `json:"timeseries,omitempty"`
+	Samples      uint64  `json:"samples,omitempty"`
+	LastReceived int64   `json:"lastReceived,omitempty"`
+	IsMonotonic  *bool   `json:"isMonotonic,omitempty"`
+	Temporality  *string `json:"temporality,omitempty"`
+}
+
+type legacyMetricMetadata struct {
+	Description string `json:"description"`
+	Unit        string `json:"unit"`
+	Type        string `json:"type"`
+	IsMonotonic bool   `json:"isMonotonic"`
+	Temporality string `json:"temporality"`
+}
+
+func metricsCatalogLooksValid(raw json.RawMessage) bool {
+	if !looksLikeJSON(raw) {
+		return false
+	}
+	var wrapper struct {
+		Data map[string]json.RawMessage `json:"data"`
+	}
+	if err := json.Unmarshal(raw, &wrapper); err != nil {
+		return false
+	}
+	metrics, ok := wrapper.Data["metrics"]
+	return ok && json.Valid(metrics)
+}
+
+func (s *SigNoz) listLegacyMetrics(ctx context.Context, start, end int64, limit int, searchText string) (json.RawMessage, error) {
+	if limit <= 0 {
+		limit = 10
+	}
+	filters := map[string]any{"items": []any{}, "op": "and"}
+	if searchText != "" {
+		filters["items"] = []any{map[string]any{
+			"id": "metric_name",
+			"op": "CONTAINS",
+			"key": map[string]any{
+				"id":   "metric_name",
+				"key":  "metric_name",
+				"type": "tag",
+			},
+			"value": searchText,
+		}}
+	}
+	body, err := json.Marshal(map[string]any{
+		"offset": 0,
+		"limit":  limit,
+		"orderBy": map[string]string{
+			"columnName": "metric_name",
+			"order":      "asc",
+		},
+		"start":   start,
+		"end":     end,
+		"filters": filters,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("marshal legacy metrics request: %w", err)
+	}
+
+	reqURL := fmt.Sprintf("%s/api/v1/metrics", s.baseURL)
+	raw, err := s.doReplaySafePost(ctx, reqURL, body, DefaultQueryTimeout)
+	if err != nil {
+		return nil, err
+	}
+
+	var response struct {
+		Status string `json:"status"`
+		Data   struct {
+			Metrics []legacyMetricDetail `json:"metrics"`
+			Total   uint64               `json:"total"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(raw, &response); err != nil {
+		return nil, fmt.Errorf("decode legacy metrics response: %w", err)
+	}
+	if response.Data.Metrics == nil {
+		return nil, fmt.Errorf("legacy metrics response is missing data.metrics")
+	}
+
+	metrics := make([]normalizedMetricDetail, 0, len(response.Data.Metrics))
+	for _, metric := range response.Data.Metrics {
+		normalized := normalizedMetricDetail{
+			MetricName:   metric.MetricName,
+			Description:  metric.Description,
+			Type:         metric.Type,
+			Unit:         metric.Unit,
+			TimeSeries:   metric.TimeSeries,
+			Samples:      metric.Samples,
+			LastReceived: metric.LastReceived,
+		}
+		if searchText != "" && metric.MetricName == searchText {
+			s.enrichLegacyMetricMetadata(ctx, &normalized)
+		}
+		metrics = append(metrics, normalized)
+	}
+
+	result, err := json.Marshal(map[string]any{
+		"status": "success",
+		"data": map[string]any{
+			"metrics": metrics,
+			"total":   response.Data.Total,
+		},
+	})
+	if err != nil {
+		return nil, fmt.Errorf("encode normalized metrics response: %w", err)
+	}
+	return result, nil
+}
+
+func (s *SigNoz) enrichLegacyMetricMetadata(ctx context.Context, metric *normalizedMetricDetail) {
+	params := url.Values{"metricName": []string{metric.MetricName}}
+	reqURL := fmt.Sprintf("%s/api/v4/metric/metric_metadata?%s", s.baseURL, params.Encode())
+	raw, err := s.doRequest(ctx, http.MethodGet, reqURL, nil, DefaultQueryTimeout)
+	if err != nil {
+		s.logger.DebugContext(s.ensureTenantContext(ctx), "legacy metric metadata enrichment failed",
+			slog.String("metricName", metric.MetricName), logpkg.ErrAttr(err))
+		return
+	}
+	var metadata legacyMetricMetadata
+	if err := json.Unmarshal(raw, &metadata); err != nil {
+		s.logger.DebugContext(s.ensureTenantContext(ctx), "legacy metric metadata response is invalid",
+			slog.String("metricName", metric.MetricName), logpkg.ErrAttr(err))
+		return
+	}
+	metric.Description = metadata.Description
+	metric.Unit = metadata.Unit
+	metric.Type = metadata.Type
+	metric.IsMonotonic = &metadata.IsMonotonic
+	metric.Temporality = &metadata.Temporality
 }
 
 func (s *SigNoz) ListMetricKeys(ctx context.Context) (json.RawMessage, error) {
